@@ -10,13 +10,15 @@ A cross-platform Python library for integrating with the PepeUnit IoT platform. 
 
 Requires Python 3.12 or newer. The package includes the REST and MQTT clients and installs HTTPX and Paho MQTT as dependencies.
 
+Run the installation from the root of this checkout.
+
 ```bash
-pip install pepeunit-client
+python -m pip install .
 ```
 
 ## Usage Example
 
-Create a Unit from the [universal test Unit](https://git.pepemoss.com/pepe/pepeunit/units/universal_test_unit) repository and copy its `.env` from the firmware archive into `example/`. Run the example from a checkout with the package installed.
+Create a Unit from the [universal test Unit](https://git.pepemoss.com/pepe/pepeunit/units/universal_test_unit) repository and copy its `.env` from **Control → Unit files** into `example/`. Run the example from a checkout with the package installed.
 
 ```bash
 cd example
@@ -40,18 +42,18 @@ Main client class for interacting with the PepeUnit platform.
 | `refresh_io_topics()` | Fetches `io_topics.yml` and replaces MQTT subscriptions |
 | `set_state_storage(state)` | Saves a string to Unit Storage |
 | `get_state_storage()` | Returns the stored string |
-| `update_device_program(archive_path)` | Extracts and applies update archive to the device |
+| `update_device_program(archive_path, tag_name=tag_name)` | Extracts and applies update archive to the device |
 | `publish_to_topics(topic_key, message)` | Publishes message to topics by topic key |
 | `run_main_cycle()` | Runs the main application cycle (blocking) |
 | `set_output_handler(output_handler)` | Sets a custom handler for output operations |
 | `set_custom_update_handler(custom_update_handler)` | Sets a handler called with `(client, payload)` for firmware updates |
 | `stop_main_cycle()` | Stops the running main cycle |
 
-The server sends commands as JSON objects with a `command` field (`Update`, `EnvUpdate`, `IOTopicsUpdate`, `LogSync`, or `Reset`). `Update` also carries `pu_commit_version`. For compiled firmware, install a custom update handler to use the `compiled_firmware_link` in the payload.
+The server sends commands as JSON objects with a `command` field (`Update`, `EnvUpdate`, `IOTopicsUpdate`, `LogSync`, or `Reset`). An `Update` includes the tag name in `pu_tag_version`, the download URL in `asset_url`, and the file name in `asset_name`. The client installs ZIP, TAR, or TGZ archives and downloads the Unit's `.env` separately. Custom update handlers can install other asset types.
 
 `IOTopicsUpdate` fetches `io_topics.yml` and updates the MQTT subscriptions and output addresses. The client reapplies the latest input subscriptions on reconnect.
 
-`EnvUpdate` applies the typed values to `client.settings` and keeps the installed `PU_COMMIT_VERSION` until firmware is applied. REST requests use the updated settings on the next call. MQTT reads the current token on each connection attempt. Broker host, port, and keepalive are read when `connect()` is called.
+`EnvUpdate` applies the typed values to `client.settings` and keeps the installed `PU_TAG_VERSION` until firmware is applied. REST requests use the updated settings on the next call. MQTT reads the current token on each connection attempt. Broker host, port, and keepalive are read when `connect()` is called.
 
 ### Logger
 
@@ -124,7 +126,7 @@ REST API client for PepeUnit server.
 
 | Method | Description |
 |--------|-------------|
-| `download_update(file_path)` | Downloads firmware update archive |
+| `download_update(file_path, asset_url=url)` | Downloads the selected release asset |
 | `download_env(file_path)` | Downloads the device `.env` from `GET /units/env/{uuid}` |
 | `get_io_topics()` | Fetches and decodes `GET /units/io_topics/{uuid}` |
 | `set_state_storage(state)` | Saves a string to Unit Storage |

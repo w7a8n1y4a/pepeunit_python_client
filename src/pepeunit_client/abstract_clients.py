@@ -58,14 +58,9 @@ class AbstractPepeunitRestClient(ABC):
         self.settings = settings
     
     @abstractmethod
-    def download_update(self, file_path: str) -> None:
-        """
-        Download firmware update archive.
-        
-        Args:
-            file_path: Local path where to save the downloaded file
-        """
-    
+    def download_update(self, file_path: str, *, asset_url: str) -> None:
+        """Download the selected release asset to a local file."""
+
     @abstractmethod
     def download_env(self, file_path: str) -> None:
         """

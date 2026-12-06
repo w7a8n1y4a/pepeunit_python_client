@@ -17,18 +17,32 @@ class PepeunitRestClient(AbstractPepeunitRestClient):
         super().__init__(settings)
         self._httpx_client = httpx
 
-    def download_update(self, file_path: str) -> None:
-        wbits = 9
-        level = 9
-        url = f"{self._get_base_url()}/units/firmware/tgz/{self.settings.unit_uuid}?wbits={wbits}&level={level}"
-        headers = self._get_auth_headers()
-        
-        response = self._httpx_client.get(url, headers=headers)
-        response.raise_for_status()
-        
-        with open(file_path, 'wb') as f:
-            f.write(response.content)
-    
+    def download_update(self, file_path: str, *, asset_url: str) -> None:
+        url = httpx.URL(asset_url)
+        if url.scheme not in ("http", "https") or not url.host or url.username or url.password:
+            raise ValueError("Firmware asset URL must be an HTTP(S) URL")
+        api = httpx.URL(self._get_base_url())
+        headers = {"accept": "application/octet-stream"}
+        if (url.scheme, url.host, url.port) == (api.scheme, api.host, api.port):
+            headers["authorization"] = f"Bearer {self.settings.PU_AUTH_TOKEN}"
+        destination = Path(file_path)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        pending = None
+        try:
+            with self._httpx_client.stream(
+                "GET", url, headers=headers,
+                follow_redirects=True, timeout=30.0,
+            ) as response:
+                response.raise_for_status()
+                with NamedTemporaryFile(dir=destination.parent, delete=False) as temporary:
+                    pending = Path(temporary.name)
+                    for chunk in response.iter_bytes():
+                        temporary.write(chunk)
+            pending.replace(destination)
+        finally:
+            if pending is not None:
+                pending.unlink(missing_ok=True)
+
     def download_env(self, file_path: str) -> None:
         url = f"{self._get_base_url()}/units/env/{self.settings.unit_uuid}"
         headers = self._get_auth_headers()

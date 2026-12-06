@@ -37,8 +37,9 @@ class BackendTopicCommand(Enum):
 
 class BackendTopicCommandKey(StrEnum):
     COMMAND = "command"
-    COMMIT_VERSION = "pu_commit_version"
-    COMPILED_FIRMWARE_LINK = "compiled_firmware_link"
+    TAG_VERSION = "pu_tag_version"
+    ASSET_URL = "asset_url"
+    ASSET_NAME = "asset_name"
 
 
 class BaseOutputTopicType(Enum):

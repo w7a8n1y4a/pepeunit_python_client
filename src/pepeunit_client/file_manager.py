@@ -2,12 +2,13 @@ import json
 import os
 import re
 import shutil
+import stat
 import tarfile
 import tempfile
-import zlib
+import zipfile
 from collections.abc import Iterator
 from itertools import islice
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 
@@ -52,32 +53,55 @@ class FileManager:
 
     @staticmethod
     def extract_pepeunit_archive(file_path: str, extract_path: str) -> None:
-        with open(file_path, "rb") as source, tempfile.TemporaryFile() as archive:
-            producer = zlib.decompressobj(wbits=9)
-            for chunk in iter(lambda: source.read(65536), b""):
-                archive.write(producer.decompress(chunk))
-            archive.write(producer.flush())
-            if not producer.eof:
-                raise ValueError("Incomplete firmware archive")
-            archive.seek(0)
-            with tarfile.open(fileobj=archive, mode="r:") as tar:
-                tar.extractall(extract_path, filter="data")
+        if zipfile.is_zipfile(file_path):
+            with zipfile.ZipFile(file_path) as archive:
+                for entry in archive.infolist():
+                    FileManager._check_archive_path(entry.filename)
+                    kind = stat.S_IFMT(entry.external_attr >> 16)
+                    if kind not in (0, stat.S_IFREG, stat.S_IFDIR):
+                        raise ValueError("Firmware ZIP requires regular files or directories")
+                for entry in archive.infolist():
+                    extracted = Path(archive.extract(entry, extract_path))
+                    permissions = (entry.external_attr >> 16) & 0o777
+                    if permissions and not entry.is_dir():
+                        extracted.chmod(permissions)
+            return
+        with tarfile.open(file_path, "r:*") as archive:
+            members = archive.getmembers()
+            for entry in members:
+                FileManager._check_archive_path(entry.name)
+                if not entry.isfile() and not entry.isdir():
+                    raise ValueError("Firmware tar requires regular files or directories")
+            archive.fileobj.seek(0, os.SEEK_END)
+            archive.extractall(extract_path, members=members, filter="data")
+
+    @staticmethod
+    def _check_archive_path(name: str) -> None:
+        path = PurePosixPath(name)
+        if path.is_absolute() or ".." in path.parts or "\\" in name or PureWindowsPath(name).drive:
+            raise ValueError("Firmware archive entry is outside the installation directory")
 
     @staticmethod
     def copy_directory_contents(source_path: str, destination_path: str) -> None:
-        if not os.path.exists(source_path):
-            raise FileNotFoundError(f"Source directory does not exist: {source_path}")
-        
-        os.makedirs(destination_path, exist_ok=True)
-        
-        for item in os.listdir(source_path):
-            source_item = os.path.join(source_path, item)
-            destination_item = os.path.join(destination_path, item)
-            
-            if os.path.isdir(source_item):
-                shutil.copytree(source_item, destination_item, dirs_exist_ok=True)
+        source = Path(source_path)
+        destination = Path(destination_path)
+        destination.mkdir(parents=True, exist_ok=True)
+        for item in source.iterdir():
+            target = destination / item.name
+            if item.is_dir():
+                if target.is_symlink() or (target.exists() and not target.is_dir()):
+                    raise ValueError(f"Installation path is not a directory: {target}")
+                FileManager.copy_directory_contents(str(item), str(target))
+            elif item.is_file():
+                with tempfile.NamedTemporaryFile(dir=destination, delete=False) as file:
+                    pending = Path(file.name)
+                try:
+                    shutil.copy2(item, pending)
+                    pending.replace(target)
+                finally:
+                    pending.unlink(missing_ok=True)
             else:
-                shutil.copy2(source_item, destination_item)
+                raise ValueError(f"Unsupported firmware entry: {item}")
 
     @staticmethod
     def append_ndjson_with_limit(file_path: str, item: dict[str, Any], max_lines: int) -> None:

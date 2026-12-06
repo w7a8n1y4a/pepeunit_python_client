@@ -39,13 +39,11 @@ class PepeunitClient:
         rest_client: AbstractPepeunitRestClient | None = None,
         cycle_speed: float = 0.1,
         restart_mode: RestartMode = RestartMode.RESTART_EXEC,
-        ff_version_check_enable: bool = True,
         ff_console_log_enable: bool = True,
     ):
         self.env_file_path = env_file_path
         self.cycle_speed = cycle_speed
         self.restart_mode = restart_mode
-        self.ff_version_check_enable = ff_version_check_enable
 
         self.settings = Settings(env_file_path)
         self.io_topics = IOTopics()
@@ -83,7 +81,7 @@ class PepeunitClient:
                     'mem_free': memory_info.available,
                     'mem_alloc': memory_info.total - memory_info.available,
                     'freq': freq,
-                    'pu_commit_version': self.settings.PU_COMMIT_VERSION,
+                    'pu_tag_version': self.settings.PU_TAG_VERSION,
                 }
             except Exception:
                 pass
@@ -93,7 +91,7 @@ class PepeunitClient:
             'mem_free': 0,
             'mem_alloc': 0,
             'freq': 0,
-            'pu_commit_version': self.settings.PU_COMMIT_VERSION,
+            'pu_tag_version': self.settings.PU_TAG_VERSION,
         }
     
     def connect(self) -> None:
@@ -132,8 +130,9 @@ class PepeunitClient:
             allowed_fields = {BackendTopicCommandKey.COMMAND}
             if command is BackendTopicCommand.UPDATE:
                 allowed_fields.update({
-                    BackendTopicCommandKey.COMMIT_VERSION,
-                    BackendTopicCommandKey.COMPILED_FIRMWARE_LINK,
+                    BackendTopicCommandKey.TAG_VERSION,
+                    BackendTopicCommandKey.ASSET_URL,
+                    BackendTopicCommandKey.ASSET_NAME,
                 })
             if unexpected_fields := payload.keys() - allowed_fields:
                 fields = ", ".join(sorted(unexpected_fields))
@@ -190,66 +189,51 @@ class PepeunitClient:
         if not self.rest_client:
             raise RuntimeError("REST client is not available")
 
-        target_version = payload.get(BackendTopicCommandKey.COMMIT_VERSION)
-        if not isinstance(target_version, str) or not target_version:
-            raise ValueError("Update requires a non-empty pu_commit_version")
+        tag_name = payload.get(BackendTopicCommandKey.TAG_VERSION)
+        asset_url = payload.get(BackendTopicCommandKey.ASSET_URL)
+        asset_name = payload.get(BackendTopicCommandKey.ASSET_NAME)
+        if not all(isinstance(value, str) and value for value in (tag_name, asset_url, asset_name)):
+            raise ValueError("Update requires pu_tag_version, asset_url, and asset_name")
 
-        link_key = BackendTopicCommandKey.COMPILED_FIRMWARE_LINK
-        compiled = link_key in payload
-        if compiled and not isinstance(payload[link_key], str):
-            raise TypeError("compiled_firmware_link must be a string")
-
-        if (
-            self.ff_version_check_enable
-            and self.settings.PU_COMMIT_VERSION == target_version
-        ):
-            self.logger.info('No update needed: current version = target version')
-            return
-            
         if self.custom_update_handler:
             self.custom_update_handler(self, payload)
             return
 
-        if compiled:
-            raise RuntimeError(
-                "Compiled firmware updates require set_custom_update_handler()"
-            )
+        with tempfile.TemporaryDirectory() as directory:
+            archive = str(Path(directory) / "firmware")
+            self.rest_client.download_update(archive, asset_url=asset_url)
+            self.update_device_program(archive, tag_name=tag_name)
+        self.logger.info(f"Installed firmware asset {asset_name}")
 
-        with tempfile.NamedTemporaryFile(suffix=".tgz", delete=False) as archive:
-            archive_path = archive.name
-        try:
-            self.rest_client.download_update(archive_path)
-            self.update_device_program(archive_path)
-        finally:
-            Path(archive_path).unlink(missing_ok=True)
-        self.logger.info("Firmware update completed")
-    
-    def update_device_program(self, archive_path: str) -> None:
-        
-        unit_directory = os.path.dirname(self.env_file_path) or os.getcwd()
-        with tempfile.TemporaryDirectory() as temp_extract_dir:
-            FileManager.extract_pepeunit_archive(archive_path, temp_extract_dir)
-            self.logger.info(f"Extracted archive to {temp_extract_dir}")
-            
-            archive_env = Path(temp_extract_dir) / ".env"
-            env_name = Path(self.env_file_path).name
-            FileManager.read_env(archive_env)
-            if env_name != archive_env.name:
-                archive_env.replace(archive_env.with_name(env_name))
-            FileManager.copy_directory_contents(temp_extract_dir, unit_directory)
-            self.logger.info(f"Copied directory contents from {temp_extract_dir} to {unit_directory}")
-        
-        os.remove(archive_path)
-        self.logger.info(f"Archive removed {archive_path}")
-        
+    def update_device_program(self, archive_path: str, *, tag_name: str) -> None:
+        if not self.rest_client:
+            raise RuntimeError("REST client is not available")
+        env_path = Path(self.env_file_path).absolute()
+        env_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=env_path.parent) as directory:
+            stage = Path(directory)
+            program = stage / "program"
+            program.mkdir()
+            FileManager.extract_pepeunit_archive(archive_path, str(program))
+            for name in {".env", env_path.name, "io_topics.yml"}:
+                reserved = program / name
+                if reserved.is_dir():
+                    raise ValueError(f"Firmware includes a directory reserved for {name}")
+                reserved.unlink(missing_ok=True)
+            if not any(program.iterdir()):
+                raise ValueError("Firmware archive is empty")
+            pending_env = stage / "env"
+            self.rest_client.download_env(str(pending_env))
+            if FileManager.read_env(pending_env).get("PU_TAG_VERSION") != tag_name:
+                raise ValueError("The selected tag changed during the update")
+            FileManager.copy_directory_contents(str(program), str(env_path.parent))
+            pending_env.replace(env_path)
+
         if self.restart_mode == RestartMode.RESTART_EXEC:
             self._restart_program()
         elif self.restart_mode == RestartMode.ENV_TOPICS_ONLY:
-            self.logger.info('Reloading environment and IO topics')
             self._reload_after_update()
-        elif self.restart_mode == RestartMode.NO_RESTART:
-            self.logger.info('Archive extracted, no restart or updates performed')
-    
+
     def _reload_after_update(self) -> None:
         self.settings.load_from_file()
         self.refresh_io_topics()

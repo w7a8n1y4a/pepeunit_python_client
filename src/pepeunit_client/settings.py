@@ -22,7 +22,7 @@ class Settings:
         "PU_STATE_SEND_INTERVAL": 60,
         "PU_MIN_LOG_LEVEL": "Debug",
         "PU_MAX_LOG_LENGTH": 64,
-        "PU_COMMIT_VERSION": "",
+        "PU_TAG_VERSION": "",
     }
 
     def __init__(self, env_file_path: str) -> None:
@@ -59,15 +59,14 @@ class Settings:
     def apply_env_update(self, downloaded: Path) -> None:
         content = downloaded.read_text(encoding="utf-8")
         values = FileManager.parse_env(content)
-        version_key = "PU_COMMIT_VERSION"
+        version_key = "PU_TAG_VERSION"
         try:
-            installed_version = FileManager.read_env(self._env_file).get(version_key)
+            installed_version = FileManager.read_env(self._env_file).get(version_key, "")
         except (OSError, ValueError):
-            installed_version = self._values.get(version_key)
+            installed_version = self._values.get(version_key, "")
 
         if (
             isinstance(installed_version, str)
-            and installed_version
             and values.get(version_key) != installed_version
         ):
             prefix = f"{version_key}="

@@ -1,4 +1,4 @@
-"""Run a Pepeunit Unit using the .env from its firmware archive."""
+"""Run a Pepeunit Unit using the .env downloaded from Pepeunit."""
 
 import time
 from pathlib import Path
