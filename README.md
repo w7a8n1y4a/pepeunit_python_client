@@ -35,7 +35,7 @@ Main client class for interacting with the PepeUnit platform.
 
 | Method | Description |
 |--------|-------------|
-| `get_system_state()` | Returns system state information (memory, CPU frequency, timestamp, version) |
+| `get_system_state()` | Returns the installed tag and available `time`, `memory`, `network`, and `cpu` measurements |
 | `set_mqtt_input_handler(handler)` | Sets a custom handler for incoming MQTT messages |
 | `download_env(file_path)` | Downloads the device `.env` and applies it when saved to the client's active settings file |
 | `connect()` | Fetches IO topics and connects to the MQTT broker |
@@ -48,6 +48,8 @@ Main client class for interacting with the PepeUnit platform.
 | `set_output_handler(output_handler)` | Sets a custom handler for output operations |
 | `set_custom_update_handler(custom_update_handler)` | Sets a handler called with `(client, payload)` for firmware updates |
 | `stop_main_cycle()` | Stops the running main cycle |
+
+The client publishes the result of `get_system_state()` on the `state` output. `time.uptime` counts milliseconds since client initialization, and `time.current_datetime` is the device clock in whole milliseconds since the Unix epoch (1970-01-01T00:00:00Z). Memory values are in bytes. `memory.flash_free` and `memory.flash_size` describe the filesystem containing the Unit's `.env`. On Linux, network measurements describe the IPv4 default route when it is available. `cpu.frequency` is in hertz and `cpu.cores` is the logical core count.
 
 The server sends commands as JSON objects with a `command` field (`Update`, `EnvUpdate`, `IOTopicsUpdate`, `LogSync`, or `Reset`). An `Update` includes the tag name in `pu_tag_version`, the download URL in `asset_url`, and the file name in `asset_name`. The client installs ZIP, TAR, or TGZ archives and downloads the Unit's `.env` separately. Custom update handlers can install other asset types.
 

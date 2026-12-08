@@ -7,11 +7,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-try:
-    import psutil
-except ImportError:
-    psutil = None
-
 from .abstract_clients import AbstractPepeunitMqttClient, AbstractPepeunitRestClient
 from .enums import (
     BackendTopicCommand,
@@ -26,6 +21,7 @@ from .logger import Logger
 from .pepeunit_mqtt_client import PepeunitMqttClient
 from .pepeunit_rest_client import PepeunitRestClient
 from .settings import Settings
+from .system_state import collect_system_state
 
 
 class PepeunitClient:
@@ -41,6 +37,7 @@ class PepeunitClient:
         restart_mode: RestartMode = RestartMode.RESTART_EXEC,
         ff_console_log_enable: bool = True,
     ):
+        self._started_at_ns = time.monotonic_ns()
         self.env_file_path = env_file_path
         self.cycle_speed = cycle_speed
         self.restart_mode = restart_mode
@@ -60,40 +57,16 @@ class PepeunitClient:
         self.custom_update_handler: Callable | None = None
 
         self._running = False
-        self._last_state_send = 0
+        self._last_state_send: float | None = None
         if self.mqtt_client is not None:
             self.mqtt_client.set_input_handler(self._dispatch_mqtt_input)
             self.logger.publish_log = lambda message: self.publish_to_topics(BaseOutputTopicType.LOG.value, message)
-        
+
     def get_system_state(self) -> dict[str, Any]:
-        if psutil is not None:
-            try:
-                memory_info = psutil.virtual_memory()
-                
-                try:
-                    cpu_freq = psutil.cpu_freq()
-                    freq = cpu_freq.current * 1_000_000 if cpu_freq else 0
-                except (AttributeError, OSError):
-                    freq = 0
-                
-                return {
-                    'millis': round(time.time() * 1000),
-                    'mem_free': memory_info.available,
-                    'mem_alloc': memory_info.total - memory_info.available,
-                    'freq': freq,
-                    'pu_tag_version': self.settings.PU_TAG_VERSION,
-                }
-            except Exception:
-                pass
-        
-        return {
-            'millis': round(time.time() * 1000),
-            'mem_free': 0,
-            'mem_alloc': 0,
-            'freq': 0,
-            'pu_tag_version': self.settings.PU_TAG_VERSION,
-        }
-    
+        return collect_system_state(
+            self.settings.PU_TAG_VERSION, Path(self.env_file_path), self._started_at_ns
+        )
+
     def connect(self) -> None:
         if not self.mqtt_client:
             raise RuntimeError("MQTT client is not available")
@@ -237,7 +210,7 @@ class PepeunitClient:
     def _reload_after_update(self) -> None:
         self.settings.load_from_file()
         self.refresh_io_topics()
-        self._last_state_send = 0
+        self._last_state_send = None
 
     def _handle_reset(self) -> None:
         self.logger.info('Reset command received, restarting program')
@@ -262,12 +235,17 @@ class PepeunitClient:
         return None
 
     def _base_mqtt_output_handler(self) -> None:
-        current_time = time.time()
         name = BaseOutputTopicType.STATE.value
-        if self.mqtt_client and name in self.io_topics.output:
-            if current_time - self._last_state_send >= self.settings.PU_STATE_SEND_INTERVAL:
-                self.publish_to_topics(name, json.dumps(self.get_system_state()))
-                self._last_state_send = current_time
+        if not self.mqtt_client or name not in self.io_topics.output:
+            return
+
+        current_time = time.monotonic()
+        if (
+            self._last_state_send is None
+            or current_time - self._last_state_send >= self.settings.PU_STATE_SEND_INTERVAL
+        ):
+            self.publish_to_topics(name, json.dumps(self.get_system_state()))
+            self._last_state_send = current_time
 
     def run_main_cycle(self) -> None:
         self._running = True
