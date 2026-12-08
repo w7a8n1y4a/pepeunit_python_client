@@ -105,12 +105,5 @@ class AbstractPepeunitRestClient(ABC):
         }
     
     def _get_base_url(self) -> str:
-        """
-        Get base URL for Pepeunit API.
-        
-        Users can override this if they need custom URL construction.
-        
-        Returns:
-            Base URL string
-        """
-        return f"{self.settings.PU_HTTP_TYPE}://{self.settings.PU_DOMAIN}{self.settings.PU_APP_PREFIX}{self.settings.PU_API_ACTUAL_PREFIX}"
+        """Return the versioned REST API URL on the configured instance."""
+        return f"{self.settings.PU_HTTP_TYPE}://{self.settings.PU_DOMAIN}/api/v1"

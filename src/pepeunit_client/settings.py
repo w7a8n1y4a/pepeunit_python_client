@@ -10,8 +10,6 @@ class Settings:
     DEFAULTS = {
         "PU_DOMAIN": "",
         "PU_HTTP_TYPE": "https",
-        "PU_APP_PREFIX": "/pepeunit",
-        "PU_API_ACTUAL_PREFIX": "/api/v1",
         "PU_MQTT_HOST": "",
         "PU_MQTT_PORT": 1883,
         "PU_MQTT_PING_INTERVAL": 20,

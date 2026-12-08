@@ -124,17 +124,17 @@ MQTT client implementation for PepeUnit.
 
 ### PepeunitRestClient
 
-REST API client for PepeUnit server.
+REST API client for Pepeunit. Requests use the fixed `/api/v1` path at the instance selected by `PU_HTTP_TYPE` and `PU_DOMAIN`.
 
 | Method | Description |
 |--------|-------------|
 | `download_update(file_path, asset_url=url)` | Downloads the selected release asset |
-| `download_env(file_path)` | Downloads the device `.env` from `GET /units/env/{uuid}` |
-| `get_io_topics()` | Fetches and decodes `GET /units/io_topics/{uuid}` |
-| `set_state_storage(state)` | Saves a string to Unit Storage |
-| `get_state_storage()` | Returns the stored string |
-| `get_input_by_output(topic, limit=100, offset=0)` | Returns the linked inputs in `unit_ios` |
-| `get_units_by_ios(unit_io_uuids, limit=100, offset=0)` | Returns units filtered by UnitIO UUIDs |
+| `download_env(file_path)` | Downloads the device `.env` from `GET /units/{uuid}/env` |
+| `get_io_topics()` | Fetches and decodes `GET /units/{uuid}/topics` |
+| `set_state_storage(state)` | Saves a string with `PUT /units/{uuid}/storage` |
+| `get_state_storage()` | Returns the stored string from `GET /units/{uuid}/storage` |
+| `get_input_by_output(topic, limit=100, offset=0)` | Lists linked inputs in the `unit_ios` field of `GET /unit-io` |
+| `get_units_by_ios(unit_io_uuids, limit=100, offset=0)` | Filters `GET /units` by UnitIO UUIDs |
 
 ### AesGcmCipher
 

@@ -44,7 +44,7 @@ class PepeunitRestClient(AbstractPepeunitRestClient):
                 pending.unlink(missing_ok=True)
 
     def download_env(self, file_path: str) -> None:
-        url = f"{self._get_base_url()}/units/env/{self.settings.unit_uuid}"
+        url = f"{self._get_base_url()}/units/{self.settings.unit_uuid}/env"
         headers = self._get_auth_headers()
         headers["accept"] = "text/plain"
         
@@ -66,7 +66,7 @@ class PepeunitRestClient(AbstractPepeunitRestClient):
                 temp_path.unlink(missing_ok=True)
     
     def get_io_topics(self) -> IOTopics:
-        url = f"{self._get_base_url()}/units/io_topics/{self.settings.unit_uuid}"
+        url = f"{self._get_base_url()}/units/{self.settings.unit_uuid}/topics"
         headers = self._get_auth_headers()
         headers["accept"] = "application/yaml"
         response = self._httpx_client.get(url, headers=headers)
@@ -74,14 +74,14 @@ class PepeunitRestClient(AbstractPepeunitRestClient):
         return IOTopics.from_yaml(response.content)
 
     def set_state_storage(self, state: str) -> None:
-        url = f"{self._get_base_url()}/units/set_state_storage/{self.settings.unit_uuid}"
+        url = f"{self._get_base_url()}/units/{self.settings.unit_uuid}/storage"
         headers = self._get_auth_headers()
 
-        response = self._httpx_client.post(url, headers=headers, json={"state": state})
+        response = self._httpx_client.put(url, headers=headers, json={"state": state})
         response.raise_for_status()
     
     def get_state_storage(self) -> str:
-        url = f"{self._get_base_url()}/units/get_state_storage/{self.settings.unit_uuid}"
+        url = f"{self._get_base_url()}/units/{self.settings.unit_uuid}/storage"
         headers = self._get_auth_headers()
         
         response = self._httpx_client.get(url, headers=headers)
@@ -94,7 +94,7 @@ class PepeunitRestClient(AbstractPepeunitRestClient):
     
     def get_input_by_output(self, topic: str, limit: int = 100, offset: int = 0) -> dict[str, Any]:
         output_uuid = IOTopic.uuid_from_topic(topic)
-        url = f"{self._get_base_url()}/unit_ios"
+        url = f"{self._get_base_url()}/unit-io"
         headers = self._get_auth_headers()
         
         params = [
