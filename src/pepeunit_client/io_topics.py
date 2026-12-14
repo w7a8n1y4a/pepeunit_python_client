@@ -1,3 +1,4 @@
+import re
 from dataclasses import dataclass, field
 from uuid import UUID
 
@@ -36,16 +37,19 @@ class IOTopics:
 
     @classmethod
     def from_yaml(cls, content: bytes) -> "IOTopics":
-        document = yaml.safe_load(content)
+        document = yaml.safe_load(content.decode('utf-8'))
         if (
             not isinstance(document, dict)
             or type(document.get("version")) is not int
             or document["version"] != 1
         ):
             raise ValueError("Unsupported io_topics.yml version")
-        return cls(
-            cls.read_topics(document, "input"), cls.read_topics(document, "output")
-        )
+        inputs = cls.read_topics(document, "input")
+        outputs = cls.read_topics(document, "output")
+        addresses = [entry.topic for entry in (*inputs.values(), *outputs.values())]
+        if inputs.keys() & outputs.keys() or len(set(addresses)) != len(addresses):
+            raise ValueError("IO topic names and addresses must be unique")
+        return cls(inputs, outputs)
 
     @staticmethod
     def read_topics(document: dict, direction: str) -> dict[str, IOTopic]:
@@ -56,6 +60,7 @@ class IOTopics:
         for name, entry in entries.items():
             if (
                 not isinstance(name, str)
+                or re.fullmatch(r'[A-Za-z0-9_.-]+', name) is None
                 or not isinstance(entry, dict)
                 or "topic" not in entry
             ):

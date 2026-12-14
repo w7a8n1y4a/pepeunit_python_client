@@ -104,14 +104,72 @@ class FileManager:
                 raise ValueError(f"Unsupported firmware entry: {item}")
 
     @staticmethod
+    def install_program(program: Path, env_path: Path, new_env: Path) -> None:
+        """Install staged files and the environment, restoring the originals on failure."""
+        destination = env_path.parent
+        backup_dir = program.parent / "backup"
+        backup_dir.mkdir()
+        directories: list[Path] = []
+        files: list[tuple[Path, Path, Path | None]] = []
+        for item in sorted(program.rglob('*')):
+            target = destination / item.relative_to(program)
+            if target.is_symlink():
+                raise ValueError(f"Installation path is a symlink: {target}")
+            if item.is_dir():
+                if target.exists() and not target.is_dir():
+                    raise ValueError(f"Installation path is not a directory: {target}")
+                if not target.exists():
+                    directories.append(target)
+            elif item.is_file() and (not target.exists() or target.is_file()):
+                files.append((item, target, None))
+            else:
+                raise ValueError(f"Unsupported firmware installation path: {target}")
+        # Record the newly installed tag only after all program files are in place.
+        files.append((new_env, env_path, None))
+        for index, (source, target, _) in enumerate(files):
+            if target.is_symlink() or (target.exists() and not target.is_file()):
+                raise ValueError(f"Installation path is not a regular file: {target}")
+            if target.exists():
+                backup = backup_dir / str(index)
+                shutil.copy2(target, backup)
+                files[index] = (source, target, backup)
+
+        created: list[Path] = []
+        installed: list[tuple[Path, Path | None]] = []
+        try:
+            for directory in directories:
+                directory.mkdir()
+                created.append(directory)
+            for source, target, backup in files:
+                source.replace(target)
+                installed.append((target, backup))
+        except OSError as error:
+            for target, backup in reversed(installed):
+                try:
+                    if backup is None:
+                        target.unlink()
+                    else:
+                        backup.replace(target)
+                except OSError as rollback_error:
+                    error.add_note(f"Could not restore {target}: {rollback_error}")
+            for directory in reversed(created):
+                try:
+                    directory.rmdir()
+                except OSError as rollback_error:
+                    error.add_note(f"Could not remove {directory}: {rollback_error}")
+            raise
+
+    @staticmethod
     def append_ndjson_with_limit(file_path: str, item: dict[str, Any], max_lines: int) -> None:
         path = Path(file_path)
         try:
+            if max_lines == 0:
+                path.unlink(missing_ok=True)
+                return
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("a", encoding="utf-8") as log:
                 log.write(json.dumps(item, ensure_ascii=False) + "\n")
-            if max_lines > 0:
-                FileManager._trim_ndjson(path, max_lines)
+            FileManager._trim_ndjson(path, max_lines)
         except (OSError, UnicodeError):
             return
 

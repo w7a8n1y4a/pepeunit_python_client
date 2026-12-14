@@ -4,7 +4,7 @@
     <img align="center" src="https://pepeunit.com/images/pepeunit-og.jpg"  width="640" height="320">
 </div>
 
-A cross-platform Python library for integrating with the PepeUnit IoT platform. This library provides MQTT and REST client functionality for managing device communications, configurations, and state management.
+A Python client for Pepeunit 1.6.0 Units using contract version V1. It connects to the REST API and MQTT broker, applies device settings, and handles standard Unit commands. [SDK contract and implementation guide](https://git.pepemoss.com/pepe/pepeunit/pepeunit/-/blob/master/docs/en/developer/libraries/AGENTS.md).
 
 ## Installation
 
@@ -39,27 +39,32 @@ Main client class for interacting with the PepeUnit platform.
 | `set_mqtt_input_handler(handler)` | Sets a custom handler for incoming MQTT messages |
 | `download_env(file_path)` | Downloads the device `.env` and applies it when saved to the client's active settings file |
 | `connect()` | Fetches IO topics and connects to the MQTT broker |
+| `disconnect()` | Stops the MQTT connection and message dispatcher |
 | `refresh_io_topics()` | Fetches `io_topics.yml` and replaces MQTT subscriptions |
 | `set_state_storage(state)` | Saves a string to Unit Storage |
 | `get_state_storage()` | Returns the stored string |
 | `update_device_program(archive_path, tag_name=tag_name)` | Extracts and applies update archive to the device |
-| `publish_to_topics(topic_key, message)` | Publishes message to topics by topic key |
+| `publish_to_topics(topic_key, message, codec=None)` | Publishes to a named output with its configured QoS. Use `codec="json"` for a Python value, `"utf8"` for text, or `"raw"` for bytes. Omit `codec` to pass a pre-encoded payload |
 | `run_main_cycle()` | Runs the main application cycle (blocking) |
 | `set_output_handler(output_handler)` | Sets a custom handler for output operations |
 | `set_custom_update_handler(custom_update_handler)` | Sets a handler called with `(client, payload)` for firmware updates |
+| `set_env_update_handler(handler)` | Calls `handler(client)` after applying validated settings. Use this to apply application-specific settings |
+| `set_reset_handler(handler)` | Calls `handler(client)` on `Reset` when the application manages its own restart |
 | `stop_main_cycle()` | Stops the running main cycle |
 
 The client publishes the result of `get_system_state()` on the `state` output. `time.uptime` counts milliseconds since client initialization, and `time.current_datetime` is the device clock in whole milliseconds since the Unix epoch (1970-01-01T00:00:00Z). Memory values are in bytes. `memory.flash_free` and `memory.flash_size` describe the filesystem containing the Unit's `.env`. On Linux, network measurements describe the IPv4 default route when it is available. `cpu.frequency` is in hertz and `cpu.cores` is the logical core count.
 
 The server sends commands as JSON objects with a `command` field (`Update`, `EnvUpdate`, `IOTopicsUpdate`, `LogSync`, or `Reset`). An `Update` includes the tag name in `pu_tag_version`, the download URL in `asset_url`, and the file name in `asset_name`. The client installs ZIP, TAR, or TGZ archives and downloads the Unit's `.env` separately. Custom update handlers can install other asset types.
 
-`IOTopicsUpdate` fetches `io_topics.yml` and updates the MQTT subscriptions and output addresses. The client reapplies the latest input subscriptions on reconnect.
+`IOTopicsUpdate` fetches `io_topics.yml` and waits for the broker to acknowledge subscription changes before switching the topic map. The client fetches the current map again after reconnecting. When REST is temporarily unavailable, it can use the last accepted map while retrying the fetch.
 
-`EnvUpdate` applies the typed values to `client.settings` and keeps the installed `PU_TAG_VERSION` until firmware is applied. REST requests use the updated settings on the next call. MQTT reads the current token on each connection attempt. Broker host, port, and keepalive are read when `connect()` is called.
+`EnvUpdate` validates and applies the typed values to `client.settings`. Changes to the instance address, credentials, broker address, port, or MQTT timing replace the active MQTT session. The client retains the working configuration if the new session fails. The reported tag always describes the running program. For MQTT TLS, pass an `ssl.SSLContext` as `mqtt_tls`; the client configures MQTT TLS independently of `PU_HTTP_TYPE`. Paho advertises the shorter of `PU_MQTT_KEEPALIVE` and `PU_MQTT_PING_INTERVAL` as its keepalive to respect both timing limits.
+
+The built-in updater stages the archive and downloads the environment for the selected tag before installing any files. If a file replacement fails, it restores the files already replaced. When an update stages a new program without restarting it, the client continues to report the running tag until the new process starts.
 
 ### Logger
 
-The logger writes one JSON object per line to its NDJSON file and publishes JSON batches on the `log` output.
+The logger writes one JSON object per line to its NDJSON file and publishes JSON batches on the `log` output. `PU_MAX_LOG_LENGTH=0` disables local retention. Each log entry contains at most 4096 UTF-8 bytes of text.
 
 | Method | Description |
 |--------|-------------|
@@ -118,6 +123,7 @@ MQTT client implementation for PepeUnit.
 |--------|-------------|
 | `connect()` | Connects to MQTT broker and starts message loop |
 | `disconnect()` | Disconnects from MQTT broker and stops message loop |
+| `wait_ready(timeout)` | Waits for the connection and successful subscription acknowledgements |
 | `set_input_handler(handler)` | Sets handler function for incoming MQTT messages |
 | `set_subscriptions(topics)` | Applies a mapping of input MQTT addresses to QoS levels |
 | `publish(topic, message, qos=0)` | Publishes a message with the specified QoS |
@@ -130,7 +136,9 @@ REST API client for Pepeunit. Requests use the fixed `/api/v1` path at the insta
 |--------|-------------|
 | `download_update(file_path, asset_url=url)` | Downloads the selected release asset |
 | `download_env(file_path)` | Downloads the device `.env` from `GET /units/{uuid}/env` |
+| `get_env_max_size()` | Returns `max_chars` from `GET /units/{uuid}/env/max-size` |
 | `get_io_topics()` | Fetches and decodes `GET /units/{uuid}/topics` |
+| `get_selected_firmware()` | Returns the selected tag's UUID and name from `GET /units/{uuid}/firmware` |
 | `set_state_storage(state)` | Saves a string with `PUT /units/{uuid}/storage` |
 | `get_state_storage()` | Returns the stored string from `GET /units/{uuid}/storage` |
 | `get_input_by_output(topic, limit=100, offset=0)` | Lists linked inputs in the `unit_ios` field of `GET /unit-io` |
@@ -162,5 +170,5 @@ Method | Description
 | `BaseOutputTopicType` | `LOG` | Log output topic |
 | `BaseOutputTopicType` | `STATE` | State output topic |
 | `RestartMode` | `RESTART_EXEC` | Restart using os.execv (replaces process) |
-| `RestartMode` | `ENV_TOPICS_ONLY` | Reload env and IO topics without restart |
+| `RestartMode` | `ENV_TOPICS_ONLY` | Reload settings and IO topics after installing the archive. Report the running tag until restart |
 | `RestartMode` | `NO_RESTART` | Extract archive without restarting the process |

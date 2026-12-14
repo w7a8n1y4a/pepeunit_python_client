@@ -1,5 +1,6 @@
 import json
 import os
+import ssl
 import sys
 import tempfile
 import time
@@ -36,6 +37,7 @@ class PepeunitClient:
         cycle_speed: float = 0.1,
         restart_mode: RestartMode = RestartMode.RESTART_EXEC,
         ff_console_log_enable: bool = True,
+        mqtt_tls: ssl.SSLContext | None = None,
     ):
         self._started_at_ns = time.monotonic_ns()
         self.env_file_path = env_file_path
@@ -43,23 +45,32 @@ class PepeunitClient:
         self.restart_mode = restart_mode
 
         self.settings = Settings(env_file_path)
+        self._configuration_lock = self.settings._configuration_lock
         self.io_topics = IOTopics()
         self.logger = Logger(log_file_path, self.settings, ff_console_log_enable)
         self.mqtt_client: AbstractPepeunitMqttClient | None = None
         self.rest_client: AbstractPepeunitRestClient | None = None
         if enable_mqtt:
-            self.mqtt_client = mqtt_client or PepeunitMqttClient(self.settings, self.logger)
+            self.mqtt_client = mqtt_client or PepeunitMqttClient(
+                self.settings, self.logger, tls=mqtt_tls
+            )
+            self.mqtt_client.settings = self.settings
         if enable_mqtt or enable_rest:
             self.rest_client = rest_client or PepeunitRestClient(self.settings)
+            self.rest_client.settings = self.settings
 
         self.mqtt_input_handler: Callable | None = None
         self.mqtt_output_handler: Callable | None = None
         self.custom_update_handler: Callable | None = None
+        self._env_update_handler: Callable | None = None
+        self._reset_handler: Callable | None = None
 
         self._running = False
+        self._installed_tag: str | None = None
         self._last_state_send: float | None = None
         if self.mqtt_client is not None:
             self.mqtt_client.set_input_handler(self._dispatch_mqtt_input)
+            self.mqtt_client.set_reconnect_handler(self._refresh_after_reconnect)
             self.logger.publish_log = lambda message: self.publish_to_topics(BaseOutputTopicType.LOG.value, message)
 
     def get_system_state(self) -> dict[str, Any]:
@@ -73,15 +84,22 @@ class PepeunitClient:
         self.refresh_io_topics()
         self.mqtt_client.connect()
 
+    def disconnect(self) -> None:
+        if self.mqtt_client is not None:
+            self.mqtt_client.disconnect()
+
     def set_mqtt_input_handler(self, handler: Callable) -> None:
         if not self.mqtt_client:
             raise RuntimeError("MQTT client is not available")
         self.mqtt_input_handler = handler
 
     def _dispatch_mqtt_input(self, msg) -> None:
-        self._base_mqtt_input_func(msg)
-        if self.mqtt_input_handler:
-            self.mqtt_input_handler(self, msg)
+        with self._configuration_lock:
+            if self.io_topics.input_name(msg.topic) is None:
+                return
+            self._base_mqtt_input_func(msg)
+            if self.mqtt_input_handler:
+                self.mqtt_input_handler(self, msg)
 
     def _base_mqtt_input_func(self, msg) -> None:
         try:
@@ -123,28 +141,71 @@ class PepeunitClient:
                 self._handle_reset()
         except Exception as error:
             self.logger.error(f"Error in standard MQTT input handler: {error}")
+            if topic is BaseInputTopicType.IO_TOPICS_UPDATE and self.mqtt_client is not None:
+                self.mqtt_client.request_topic_refresh()
 
     def download_env(self, file_path: str) -> None:
         if not self.rest_client:
             raise RuntimeError("REST client is not available")
         env_path = Path(self.env_file_path)
-        if Path(file_path).resolve() == env_path.resolve():
-            env_path.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(dir=env_path.parent) as directory:
-                downloaded = Path(directory) / env_path.name
-                self.rest_client.download_env(str(downloaded))
-                self.settings.apply_env_update(downloaded)
-        else:
-            self.rest_client.download_env(file_path)
+        with self._configuration_lock:
+            if Path(file_path).resolve() == env_path.resolve():
+                env_path.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(dir=env_path.parent) as directory:
+                    downloaded = Path(directory) / env_path.name
+                    self.rest_client.download_env(str(downloaded))
+                    values = self.settings.prepare_env_update(downloaded)
+                    self._apply_runtime_settings(values, downloaded=downloaded)
+            else:
+                self.rest_client.download_env(file_path)
         self.logger.info("Updated environment settings")
+
+    def _apply_runtime_settings(self, values: dict[str, Any], *, downloaded: Path | None = None) -> None:
+        previous = self.settings.snapshot()
+        previous_transport = self.settings.transport_configuration()
+        mqtt = self.mqtt_client
+        previous_topics = self.io_topics
+        reconnect_attempted = False
+        self.settings._apply_values(values)
+        try:
+            transport = self.settings.transport_configuration()
+            topics = previous_topics
+            if mqtt is not None and transport != previous_transport:
+                if transport[:3] != previous_transport[:3]:
+                    topics = self.rest_client.get_io_topics()
+                reconnect_attempted = True
+                mqtt.reconfigure(self._subscriptions_for(topics))
+            if downloaded is not None:
+                downloaded.replace(self.env_file_path)
+            self.io_topics = topics
+        except Exception as error:
+            self.settings._apply_values(previous)
+            if reconnect_attempted:
+                try:
+                    mqtt.reconfigure(self._subscriptions_for(previous_topics))
+                except Exception as rollback_error:
+                    error.add_note(f"Could not restore MQTT transport: {rollback_error}")
+            raise
+        self._last_state_send = None
+        if self._env_update_handler is not None:
+            self._env_update_handler(self)
+
+    @staticmethod
+    def _subscriptions_for(topics: IOTopics) -> dict[str, int]:
+        return {io.topic: io.qos for io in topics.input.values()}
 
     def refresh_io_topics(self) -> None:
         if not self.rest_client:
             raise RuntimeError("REST client is not available")
-        topics = self.rest_client.get_io_topics()
-        if self.mqtt_client:
-            self.mqtt_client.set_subscriptions({io.topic: io.qos for io in topics.input.values()})
-        self.io_topics = topics
+        with self._configuration_lock:
+            topics = self.rest_client.get_io_topics()
+            if self.mqtt_client:
+                self.mqtt_client.set_subscriptions(self._subscriptions_for(topics))
+            self.io_topics = topics
+
+    def _refresh_after_reconnect(self) -> None:
+        self.refresh_io_topics()
+        self._last_state_send = None
 
     def set_state_storage(self, state: str) -> None:
         if not self.rest_client:
@@ -167,9 +228,16 @@ class PepeunitClient:
         asset_name = payload.get(BackendTopicCommandKey.ASSET_NAME)
         if not all(isinstance(value, str) and value for value in (tag_name, asset_url, asset_name)):
             raise ValueError("Update requires pu_tag_version, asset_url, and asset_name")
+        fields = ((tag_name, 4096), (asset_url, 2048), (asset_name, 4096))
+        if any(len(value.encode('utf-8')) > maximum for value, maximum in fields):
+            raise ValueError("Update field exceeds the V1 size limit")
 
+        if tag_name in (self.settings.PU_TAG_VERSION, self._installed_tag):
+            self._last_state_send = None
+            return
         if self.custom_update_handler:
             self.custom_update_handler(self, payload)
+            self._installed_tag = tag_name
             return
 
         with tempfile.TemporaryDirectory() as directory:
@@ -179,6 +247,10 @@ class PepeunitClient:
         self.logger.info(f"Installed firmware asset {asset_name}")
 
     def update_device_program(self, archive_path: str, *, tag_name: str) -> None:
+        with self._configuration_lock:
+            self._install_update(archive_path, tag_name)
+
+    def _install_update(self, archive_path: str, tag_name: str) -> None:
         if not self.rest_client:
             raise RuntimeError("REST client is not available")
         env_path = Path(self.env_file_path).absolute()
@@ -197,10 +269,12 @@ class PepeunitClient:
                 raise ValueError("Firmware archive is empty")
             pending_env = stage / "env"
             self.rest_client.download_env(str(pending_env))
-            if FileManager.read_env(pending_env).get("PU_TAG_VERSION") != tag_name:
+            values = FileManager.read_env(pending_env)
+            self.settings.validate_download(values)
+            if values.get("PU_TAG_VERSION") != tag_name:
                 raise ValueError("The selected tag changed during the update")
-            FileManager.copy_directory_contents(str(program), str(env_path.parent))
-            pending_env.replace(env_path)
+            FileManager.install_program(program, env_path, pending_env)
+            self._installed_tag = tag_name
 
         if self.restart_mode == RestartMode.RESTART_EXEC:
             self._restart_program()
@@ -208,16 +282,24 @@ class PepeunitClient:
             self._reload_after_update()
 
     def _reload_after_update(self) -> None:
-        self.settings.load_from_file()
-        self.refresh_io_topics()
-        self._last_state_send = None
+        with self._configuration_lock:
+            values = FileManager.read_env(self.env_file_path)
+            self.settings.validate_download(values)
+            # This mode leaves the running program in place until its next restart.
+            values['PU_TAG_VERSION'] = self.settings.PU_TAG_VERSION
+            self._apply_runtime_settings(values)
+            self.refresh_io_topics()
 
     def _handle_reset(self) -> None:
         self.logger.info('Reset command received, restarting program')
-        self._restart_program()
+        if self._reset_handler is not None:
+            self._reset_handler(self)
+        else:
+            self._restart_program()
 
     def _restart_program(self) -> None:
         self.stop_main_cycle()
+        self.disconnect()
         self.logger.info("Replacing current process")
         os.execv(sys.executable, [sys.executable] + sys.argv)
 
@@ -226,17 +308,28 @@ class PepeunitClient:
         if entries:
             self.publish_to_topics(BaseOutputTopicType.LOG.value, json.dumps(entries))
 
-    def publish_to_topics(self, topic_key: str, message: Any) -> Any:
+    def publish_to_topics(self, topic_key: str, message: Any, *, codec: str | None = None) -> Any:
         if not self.mqtt_client:
             raise RuntimeError("MQTT client is not available")
-        output = self.io_topics.output.get(topic_key)
-        if output is not None:
-            return self.mqtt_client.publish(output.topic, message, qos=output.qos)
-        return None
+        if codec == 'json':
+            message = json.dumps(message, ensure_ascii=False, allow_nan=False)
+        elif codec == 'utf8' and not isinstance(message, str):
+            raise TypeError("The utf8 codec requires a string")
+        elif codec == 'raw' and not isinstance(message, (bytes, bytearray)):
+            raise TypeError("The raw codec requires bytes")
+        elif codec not in (None, 'utf8', 'raw'):
+            raise ValueError(f"Unsupported MQTT codec: {codec}")
+        with self._configuration_lock:
+            output = self.io_topics.output.get(topic_key)
+            if output is not None:
+                return self.mqtt_client.publish(output.topic, message, qos=output.qos)
+            return None
 
     def _base_mqtt_output_handler(self) -> None:
         name = BaseOutputTopicType.STATE.value
         if not self.mqtt_client or name not in self.io_topics.output:
+            return
+        if isinstance(self.mqtt_client, PepeunitMqttClient) and not self.mqtt_client.is_ready:
             return
 
         current_time = time.monotonic()
@@ -268,6 +361,14 @@ class PepeunitClient:
 
     def set_custom_update_handler(self, custom_update_handler: Callable) -> None:
         self.custom_update_handler = custom_update_handler
+
+    def set_env_update_handler(self, handler: Callable) -> None:
+        """Invoke handler(client) after the new environment has been applied."""
+        self._env_update_handler = handler
+
+    def set_reset_handler(self, handler: Callable) -> None:
+        """Invoke handler(client) for Reset instead of replacing the process."""
+        self._reset_handler = handler
 
     def stop_main_cycle(self) -> None:
         self.logger.info("Main cycle stopped")

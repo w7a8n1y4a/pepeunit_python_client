@@ -13,45 +13,68 @@ if TYPE_CHECKING:
 
 
 class PepeunitRestClient(AbstractPepeunitRestClient):
-    def __init__(self, settings: 'Settings'):
+    def __init__(self, settings: 'Settings', *, max_config_bytes: int = 8 * 1024 * 1024):
         super().__init__(settings)
         self._httpx_client = httpx
+        self._max_config_bytes = max_config_bytes
+
+    @staticmethod
+    def _check_asset_url(url: httpx.URL) -> None:
+        if url.scheme not in ('http', 'https') or not url.host or url.username or url.password:
+            raise ValueError("Firmware asset URL must be an HTTP(S) URL without credentials")
+
+    @staticmethod
+    def _origin(url: httpx.URL) -> tuple:
+        return url.scheme, url.host, url.port
+
+    def _request_parameters(
+        self, path: str, *, unit: bool = False, accept: str | None = None,
+    ) -> tuple[str, dict[str, str]]:
+        with self.settings._configuration_lock:
+            base = self._get_base_url()
+            headers = self._get_auth_headers()
+            if unit:
+                base = f"{base}/units/{self.settings.unit_uuid}"
+            if accept is not None:
+                headers['accept'] = accept
+            return base + path, headers
 
     def download_update(self, file_path: str, *, asset_url: str) -> None:
         url = httpx.URL(asset_url)
-        if url.scheme not in ("http", "https") or not url.host or url.username or url.password:
-            raise ValueError("Firmware asset URL must be an HTTP(S) URL")
-        api = httpx.URL(self._get_base_url())
-        headers = {"accept": "application/octet-stream"}
-        if (url.scheme, url.host, url.port) == (api.scheme, api.host, api.port):
-            headers["authorization"] = f"Bearer {self.settings.PU_AUTH_TOKEN}"
+        with self.settings._configuration_lock:
+            api = httpx.URL(self._get_base_url())
+            headers = {"accept": "application/octet-stream"}
+            if self._origin(url) == self._origin(api):
+                headers["authorization"] = f"Bearer {self.settings.PU_AUTH_TOKEN}"
         destination = Path(file_path)
         destination.parent.mkdir(parents=True, exist_ok=True)
         pending = None
         try:
-            with self._httpx_client.stream(
-                "GET", url, headers=headers,
-                follow_redirects=True, timeout=30.0,
-            ) as response:
-                response.raise_for_status()
-                with NamedTemporaryFile(dir=destination.parent, delete=False) as temporary:
-                    pending = Path(temporary.name)
-                    for chunk in response.iter_bytes():
-                        temporary.write(chunk)
-            pending.replace(destination)
+            for _ in range(11):
+                self._check_asset_url(url)
+                with self._httpx_client.stream(
+                    "GET", url, headers=headers, follow_redirects=False, timeout=30.0,
+                ) as response:
+                    if response.has_redirect_location:
+                        url = url.join(response.headers['location'])
+                        if self._origin(url) != self._origin(api):
+                            headers.pop('authorization', None)
+                        continue
+                    response.raise_for_status()
+                    with NamedTemporaryFile(dir=destination.parent, delete=False) as temporary:
+                        pending = Path(temporary.name)
+                        for chunk in response.iter_bytes():
+                            temporary.write(chunk)
+                pending.replace(destination)
+                return
+            raise ValueError("Too many firmware asset redirects")
         finally:
             if pending is not None:
                 pending.unlink(missing_ok=True)
 
     def download_env(self, file_path: str) -> None:
-        url = f"{self._get_base_url()}/units/{self.settings.unit_uuid}/env"
-        headers = self._get_auth_headers()
-        headers["accept"] = "text/plain"
-        
-        response = self._httpx_client.get(url, headers=headers)
-        response.raise_for_status()
-        
-        content = response.content
+        url, headers = self._request_parameters('/env', unit=True, accept='text/plain')
+        content = self._read_configuration(url, headers)
         FileManager.parse_env(content.decode("utf-8"))
         destination = Path(file_path)
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -66,23 +89,42 @@ class PepeunitRestClient(AbstractPepeunitRestClient):
                 temp_path.unlink(missing_ok=True)
     
     def get_io_topics(self) -> IOTopics:
-        url = f"{self._get_base_url()}/units/{self.settings.unit_uuid}/topics"
-        headers = self._get_auth_headers()
-        headers["accept"] = "application/yaml"
+        url, headers = self._request_parameters('/topics', unit=True, accept='application/yaml')
+        return IOTopics.from_yaml(self._read_configuration(url, headers))
+
+    def _read_configuration(self, url: str, headers: dict[str, str]) -> bytes:
+        content = bytearray()
+        with self._httpx_client.stream('GET', url, headers=headers, timeout=10.0) as response:
+            response.raise_for_status()
+            for chunk in response.iter_bytes():
+                if len(content) + len(chunk) > self._max_config_bytes:
+                    raise ValueError("The Unit configuration exceeds the size limit")
+                content.extend(chunk)
+        return bytes(content)
+
+    def get_env_max_size(self) -> int:
+        url, headers = self._request_parameters('/env/max-size', unit=True)
         response = self._httpx_client.get(url, headers=headers)
         response.raise_for_status()
-        return IOTopics.from_yaml(response.content)
+        size = response.json()['max_chars']
+        if type(size) is not int or size < 0:
+            raise ValueError("Expected a nonnegative max_chars value")
+        return size
+
+    def get_selected_firmware(self) -> dict[str, str]:
+        url, headers = self._request_parameters('/firmware', unit=True)
+        response = self._httpx_client.get(url, headers=headers)
+        response.raise_for_status()
+        return response.json()
 
     def set_state_storage(self, state: str) -> None:
-        url = f"{self._get_base_url()}/units/{self.settings.unit_uuid}/storage"
-        headers = self._get_auth_headers()
+        url, headers = self._request_parameters('/storage', unit=True)
 
         response = self._httpx_client.put(url, headers=headers, json={"state": state})
         response.raise_for_status()
     
     def get_state_storage(self) -> str:
-        url = f"{self._get_base_url()}/units/{self.settings.unit_uuid}/storage"
-        headers = self._get_auth_headers()
+        url, headers = self._request_parameters('/storage', unit=True)
         
         response = self._httpx_client.get(url, headers=headers)
         response.raise_for_status()
@@ -94,8 +136,7 @@ class PepeunitRestClient(AbstractPepeunitRestClient):
     
     def get_input_by_output(self, topic: str, limit: int = 100, offset: int = 0) -> dict[str, Any]:
         output_uuid = IOTopic.uuid_from_topic(topic)
-        url = f"{self._get_base_url()}/unit-io"
-        headers = self._get_auth_headers()
+        url, headers = self._request_parameters('/unit-io')
         
         params = [
             ('order_by_create_date', 'desc'),
@@ -113,8 +154,7 @@ class PepeunitRestClient(AbstractPepeunitRestClient):
         if not unit_io_uuids:
             return {'count': 0, 'units': []}
         
-        url = f"{self._get_base_url()}/units"
-        headers = self._get_auth_headers()
+        url, headers = self._request_parameters('/units')
         
         params = [
             ('is_include_output_unit_ios', 'true'),

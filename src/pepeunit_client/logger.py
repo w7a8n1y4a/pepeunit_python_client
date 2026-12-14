@@ -37,7 +37,7 @@ class Logger:
             
         log_entry = {
             'level': level.value,
-            'text': message,
+            'text': str(message).encode('utf-8', errors='replace')[:4096].decode('utf-8', errors='ignore'),
             'create_datetime': datetime.datetime.now(datetime.UTC).isoformat(),
         }
         
@@ -74,6 +74,8 @@ class Logger:
         return list(self.iter_log())
 
     def iter_log(self) -> Iterator[dict[str, Any]]:
+        if self.settings.PU_MAX_LOG_LENGTH == 0:
+            return iter(())
         return FileManager.iter_ndjson(self.log_file_path)
 
     def reset_log(self) -> None:

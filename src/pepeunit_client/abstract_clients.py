@@ -3,9 +3,9 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from .settings import Settings
     from .io_topics import IOTopics
     from .logger import Logger
+    from .settings import Settings
 
 
 class AbstractPepeunitMqttClient(ABC):
@@ -44,6 +44,18 @@ class AbstractPepeunitMqttClient(ABC):
         Args:
             handler: Function to handle incoming MQTT messages
         """
+
+    def set_reconnect_handler(self, handler: Callable[[], None]) -> None:
+        """Optionally notify the SDK after restoring MQTT subscriptions."""
+
+    def request_topic_refresh(self) -> None:
+        """Optionally schedule a retry after a topic map refresh fails."""
+
+    def reconfigure(self, topics: dict[str, int]) -> None:
+        """Replace the active MQTT session after transport settings change."""
+        self.disconnect()
+        self.set_subscriptions(topics)
+        self.connect()
 
 
 class AbstractPepeunitRestClient(ABC):
