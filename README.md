@@ -52,7 +52,11 @@ Main client class for interacting with the PepeUnit platform.
 | `set_reset_handler(handler)` | Calls `handler(client)` on `Reset` when the application manages its own restart |
 | `stop_main_cycle()` | Stops the running main cycle |
 
-The client publishes the result of `get_system_state()` on the `state` output. `time.uptime` counts milliseconds since client initialization, and `time.current_datetime` is the device clock in whole milliseconds since the Unix epoch (1970-01-01T00:00:00Z). Memory values are in bytes. `memory.flash_free` and `memory.flash_size` describe the filesystem containing the Unit's `.env`. On Linux, network measurements describe the IPv4 default route when it is available. `cpu.frequency` is in hertz and `cpu.cores` is the logical core count.
+The client publishes the result of `get_system_state()` on the `state` output. `time.uptime` counts milliseconds since client initialization, and `time.current_datetime` is the device clock in whole milliseconds since the Unix epoch (1970-01-01T00:00:00Z).
+
+Memory values are in bytes. `memory.ram_free` is the operating system's estimate of available RAM. `memory.flash_free` and `memory.flash_size` describe the filesystem containing the Unit's `.env`. `cpu.frequency` is in hertz and `cpu.cores` is the logical core count.
+
+On Linux, macOS, BSD, and Windows the client looks for an IPv4 default route first, then an IPv6 default route. When the default route is unavailable, the client can report the address and netmask of an unambiguous active interface. The report omits measurements the operating system does not expose.
 
 The server sends commands as JSON objects with a `command` field (`Update`, `EnvUpdate`, `IOTopicsUpdate`, `LogSync`, or `Reset`). An `Update` includes the tag name in `pu_tag_version`, the download URL in `asset_url`, and the file name in `asset_name`. The client installs ZIP, TAR, or TGZ archives and downloads the Unit's `.env` separately. Custom update handlers can install other asset types.
 

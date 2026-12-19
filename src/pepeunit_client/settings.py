@@ -20,7 +20,7 @@ class Settings:
         "PU_SECRET_KEY": "",
         "PU_ENCRYPT_KEY": "",
         "PU_STATE_SEND_INTERVAL": 60,
-        "PU_MIN_LOG_LEVEL": "Debug",
+        "PU_MIN_LOG_LEVEL": "Info",
         "PU_MAX_LOG_LENGTH": 64,
         "PU_TAG_VERSION": "",
     }
@@ -76,7 +76,7 @@ class Settings:
                 raise ValueError(f"{name} must be an integer in {minimum}..{maximum}")
         if values.get('PU_HTTP_TYPE', 'https') not in ('http', 'https'):
             raise ValueError("PU_HTTP_TYPE must be http or https")
-        if values.get('PU_MIN_LOG_LEVEL', 'Debug') not in (
+        if values.get('PU_MIN_LOG_LEVEL', 'Info') not in (
             'Debug', 'Info', 'Warning', 'Error', 'Critical',
         ):
             raise ValueError("Invalid PU_MIN_LOG_LEVEL")

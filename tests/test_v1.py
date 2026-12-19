@@ -30,7 +30,7 @@ def topic_map(index: int, qos: int) -> IOTopics:
             "io_topics_update": IOTopic(address(2), 1),
             "set_value": IOTopic(address(index), qos),
         },
-        output={"value": IOTopic(address(index + 1), qos)},
+        output={"value": IOTopic(address(index + 1), qos), "log": IOTopic(address(99), 1)},
     )
 
 
@@ -279,6 +279,36 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(client.get_system_state()['pu_tag_version'], 'installed')
         self.assertEqual(client.settings.PU_STATE_SEND_INTERVAL, 12)
 
+    def test_state_topic_publishes_running_tag_and_collected_telemetry(self):
+        broker = Broker()
+        self.addCleanup(broker.close)
+        self.env_path.write_text(env(broker.port), encoding='utf-8')
+        settings = Settings(str(self.env_path))
+        topics = topic_map(10, 0)
+        state_topic = address(12)
+        topics.output['state'] = IOTopic(state_topic, 1)
+        client = PepeunitClient(
+            str(self.env_path), str(self.path / 'log'), enable_mqtt=True,
+            rest_client=FakeRest(settings, topics, env(broker.port)),
+            ff_console_log_enable=False,
+        )
+        self.addCleanup(client.disconnect)
+        client.connect()
+        self.assertTrue(client.mqtt_client.wait_ready(4))
+
+        client._base_mqtt_output_handler()
+        wait_for(
+            lambda: any(topic == state_topic for topic, _, _ in broker.publications)
+        )
+        _, payload, qos = next(
+            item for item in broker.publications if item[0] == state_topic
+        )
+        state = json.loads(payload)
+        self.assertEqual(qos, 1)
+        self.assertEqual(state['pu_tag_version'], 'installed')
+        self.assertGreaterEqual(state['time']['uptime'], 0)
+        self.assertGreater(state['time']['current_datetime'], 0)
+
     def test_reconnect_refresh_and_live_commands(self):
         broker = Broker()
         self.addCleanup(broker.close)
@@ -300,10 +330,16 @@ class ContractTests(unittest.TestCase):
         rest.topics = topic_map(20, 1)
         broker.denied_topics.add(address(10))
         broker.drop_connection()
+        wait_for(lambda: not client.mqtt_client.is_ready)
+        client.logger.info("queued while offline")
         wait_for(lambda: client.io_topics.input['set_value'].topic == address(20))
         self.assertNotIn(address(10), broker.subscribed)
         self.assertEqual(broker.subscription_attempts.count(address(10)), 1)
         self.assertEqual(broker.subscribed[address(20)], 1)
+        wait_for(lambda: any(
+            topic == address(99) and b'app: queued while offline' in payload
+            for topic, payload, _ in broker.publications
+        ))
 
         rest.topics = topic_map(30, 1)
         rest.topic_failures = 1

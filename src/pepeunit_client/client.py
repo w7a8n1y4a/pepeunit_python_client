@@ -71,7 +71,7 @@ class PepeunitClient:
         if self.mqtt_client is not None:
             self.mqtt_client.set_input_handler(self._dispatch_mqtt_input)
             self.mqtt_client.set_reconnect_handler(self._refresh_after_reconnect)
-            self.logger.publish_log = lambda message: self.publish_to_topics(BaseOutputTopicType.LOG.value, message)
+            self.logger.publish_log = self._publish_log_batch
 
     def get_system_state(self) -> dict[str, Any]:
         return collect_system_state(
@@ -95,8 +95,10 @@ class PepeunitClient:
 
     def _dispatch_mqtt_input(self, msg) -> None:
         with self._configuration_lock:
-            if self.io_topics.input_name(msg.topic) is None:
+            name = self.io_topics.input_name(msg.topic)
+            if name is None:
                 return
+            self.logger.debug(f"input {name} ({len(msg.payload)} bytes)", component="mqtt")
             self._base_mqtt_input_func(msg)
             if self.mqtt_input_handler:
                 self.mqtt_input_handler(self, msg)
@@ -107,12 +109,12 @@ class PepeunitClient:
         except ValueError:
             return
 
+        command = BackendTopicCommand[topic.name]
         try:
             payload = json.loads(msg.payload)
             if not isinstance(payload, dict):
                 raise TypeError("Expected a JSON object for a base MQTT command")
 
-            command = BackendTopicCommand[topic.name]
             if payload.get(BackendTopicCommandKey.COMMAND) != command.value:
                 raise ValueError(
                     f"Expected command {command.value!r} on {topic.value}"
@@ -129,6 +131,7 @@ class PepeunitClient:
                 fields = ", ".join(sorted(unexpected_fields))
                 raise ValueError(f"Unexpected fields for {command.value}: {fields}")
 
+            self.logger.info(f"{command.value} started", component="mqtt")
             if command is BackendTopicCommand.ENV_UPDATE:
                 self.download_env(self.env_file_path)
             elif command is BackendTopicCommand.IO_TOPICS_UPDATE:
@@ -139,10 +142,12 @@ class PepeunitClient:
                 self._handle_log_sync()
             elif command is BackendTopicCommand.RESET:
                 self._handle_reset()
-        except Exception as error:
-            self.logger.error(f"Error in standard MQTT input handler: {error}")
+        except Exception:  # noqa: BLE001 - Unit command handlers may be application callbacks.
+            self.logger.error(f"{command.value} failed", component="mqtt")
             if topic is BaseInputTopicType.IO_TOPICS_UPDATE and self.mqtt_client is not None:
                 self.mqtt_client.request_topic_refresh()
+        else:
+            self.logger.info(f"{command.value} completed", component="mqtt")
 
     def download_env(self, file_path: str) -> None:
         if not self.rest_client:
@@ -158,7 +163,6 @@ class PepeunitClient:
                     self._apply_runtime_settings(values, downloaded=downloaded)
             else:
                 self.rest_client.download_env(file_path)
-        self.logger.info("Updated environment settings")
 
     def _apply_runtime_settings(self, values: dict[str, Any], *, downloaded: Path | None = None) -> None:
         previous = self.settings.snapshot()
@@ -244,7 +248,6 @@ class PepeunitClient:
             archive = str(Path(directory) / "firmware")
             self.rest_client.download_update(archive, asset_url=asset_url)
             self.update_device_program(archive, tag_name=tag_name)
-        self.logger.info(f"Installed firmware asset {asset_name}")
 
     def update_device_program(self, archive_path: str, *, tag_name: str) -> None:
         with self._configuration_lock:
@@ -277,6 +280,7 @@ class PepeunitClient:
             self._installed_tag = tag_name
 
         if self.restart_mode == RestartMode.RESTART_EXEC:
+            self.logger.info("Update staged", component="mqtt")
             self._restart_program()
         elif self.restart_mode == RestartMode.ENV_TOPICS_ONLY:
             self._reload_after_update()
@@ -291,22 +295,35 @@ class PepeunitClient:
             self.refresh_io_topics()
 
     def _handle_reset(self) -> None:
-        self.logger.info('Reset command received, restarting program')
         if self._reset_handler is not None:
             self._reset_handler(self)
         else:
             self._restart_program()
 
     def _restart_program(self) -> None:
+        self.logger.critical("restarting", component="process")
         self.stop_main_cycle()
         self.disconnect()
-        self.logger.info("Replacing current process")
         os.execv(sys.executable, [sys.executable] + sys.argv)
 
     def _handle_log_sync(self) -> None:
         entries = self.logger.get_full_log()
-        if entries:
-            self.publish_to_topics(BaseOutputTopicType.LOG.value, json.dumps(entries))
+        for index in range(0, len(entries), 32):
+            if not self._publish_log_batch(json.dumps(entries[index:index + 32], ensure_ascii=False)):
+                raise ConnectionError("Log publication is unavailable")
+
+    def _publish_log_batch(self, message: str) -> bool:
+        name = BaseOutputTopicType.LOG.value
+        with self._configuration_lock:
+            if self.mqtt_client is None or name not in self.io_topics.output:
+                return False
+            result = self.publish_to_topics(name, message)
+        if isinstance(self.mqtt_client, PepeunitMqttClient):
+            if result is None:
+                return False
+            result.wait_for_publish(timeout=2)
+            return result.is_published()
+        return result is not False
 
     def publish_to_topics(self, topic_key: str, message: Any, *, codec: str | None = None) -> Any:
         if not self.mqtt_client:
@@ -351,8 +368,8 @@ class PepeunitClient:
                 
                 time.sleep(self.cycle_speed)
                 
-        except Exception as e:
-            self.logger.error(f"Error in main cycle: {str(e)}")
+        except Exception:  # noqa: BLE001 - The output handler is application code.
+            self.logger.error("main cycle failed", component="process")
         finally:
             self._running = False
     
@@ -371,5 +388,4 @@ class PepeunitClient:
         self._reset_handler = handler
 
     def stop_main_cycle(self) -> None:
-        self.logger.info("Main cycle stopped")
         self._running = False

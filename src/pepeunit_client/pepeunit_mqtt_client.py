@@ -36,6 +36,7 @@ class PepeunitMqttClient(AbstractPepeunitMqttClient):
         self._initial_ack_deadline: float | None = None
         self._active = False
         self._ready = False
+        self._replay_logs = False
         self._error: Exception | None = None
         self._session = 0
         self._has_connected = False
@@ -139,6 +140,7 @@ class PepeunitMqttClient(AbstractPepeunitMqttClient):
     def _clear_session(self) -> None:
         self._session += 1
         self._ready = False
+        self._replay_logs = False
         self._error = None
         self._refresh_session = None
         self._retry_subscription_at = None
@@ -157,7 +159,7 @@ class PepeunitMqttClient(AbstractPepeunitMqttClient):
             if reason_code.is_failure:
                 self._error = ConnectionError(f"MQTT connection rejected: {reason_code}")
                 self._state.notify_all()
-                self.logger.error(str(self._error), file_only=True)
+                self.logger.error("connection rejected", component="mqtt", defer=True)
                 return
             if self._has_connected and self._reconnect_handler is not None:
                 self._refresh_session = self._session
@@ -181,23 +183,30 @@ class PepeunitMqttClient(AbstractPepeunitMqttClient):
         self._error = error
         self._retry_subscription_at = monotonic() + 2
         self._state.notify_all()
-        self.logger.error(str(error), file_only=True)
+        self.logger.error("subscription failed; retrying", component="mqtt", defer=True)
 
     def _set_ready(self) -> None:
+        reconnected = self._has_connected
         self._ready = True
+        self._replay_logs = True
         self._error = None
         self._retry_subscription_at = None
         self._has_connected = True
         self._state.notify_all()
-        self.logger.info("Connected to MQTT broker", file_only=True)
+        self.logger.info(
+            "connection restored" if reconnected else "connected", component="mqtt", defer=True
+        )
 
     def _on_connect_fail(self, client, userdata) -> None:
-        self.logger.warning("MQTT broker unavailable; retrying", file_only=True)
+        self.logger.debug("broker unavailable; retrying", component="mqtt", defer=True)
 
     def _on_disconnect(self, client, userdata, flags, reason_code, properties) -> None:
         with self._state:
             if client is self._client:
+                was_ready = self._ready
                 self._clear_session()
+                if was_ready:
+                    self.logger.error("connection lost; retrying", component="mqtt", defer=True)
 
     def _on_subscribe(self, client, userdata, mid, reason_codes, properties) -> None:
         self._complete_ack(client, mid, reason_codes)
@@ -246,7 +255,7 @@ class PepeunitMqttClient(AbstractPepeunitMqttClient):
             try:
                 self._messages.put_nowait((self._session, msg))
             except Full:
-                self.logger.error("MQTT input queue full", file_only=True)
+                self.logger.error("input queue full", component="mqtt", defer=True)
 
     def _dispatch(self, messages: Queue, stop: Event) -> None:
         refresh_at = 0.0
@@ -266,8 +275,8 @@ class PepeunitMqttClient(AbstractPepeunitMqttClient):
                 try:
                     if self._reconnect_handler is not None:
                         self._reconnect_handler()
-                except Exception as error:
-                    self.logger.warning(f"Could not refresh MQTT topics: {error}", file_only=True)
+                except Exception:  # noqa: BLE001 - Keep the dispatch worker alive when a callback fails.
+                    self.logger.warning("topic refresh failed; retrying", component="mqtt", defer=True)
                     with self._state:
                         if (
                             self._session == refresh_session
@@ -282,6 +291,12 @@ class PepeunitMqttClient(AbstractPepeunitMqttClient):
                         if self._refresh_session == refresh_session:
                             self._refresh_session = None
                     refresh_at = 0.0
+            with self._state:
+                replay_logs = self._replay_logs and self._ready and self._refresh_session is None
+                if replay_logs:
+                    self._replay_logs = False
+            if replay_logs:
+                self.logger.flush()
             try:
                 session, message = messages.get(timeout=0.2)
             except Empty:
@@ -293,8 +308,8 @@ class PepeunitMqttClient(AbstractPepeunitMqttClient):
             if current and self._input_handler is not None:
                 try:
                     self._input_handler(message)
-                except Exception as error:
-                    self.logger.error(f"Error processing MQTT message: {error}", file_only=True)
+                except Exception:  # noqa: BLE001 - Keep the dispatch worker alive when a callback fails.
+                    self.logger.error("input handler failed", component="mqtt")
 
     def set_input_handler(self, handler: Callable) -> None:
         self._input_handler = handler
